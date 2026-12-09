@@ -13,205 +13,332 @@
 #define MAKE_DIR(path) mkdir((path), 0755)
 #endif
 
-static uint16_t read_u16_le(const uint8_t *buf) {
-    return (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+enum {
+    MAX_TEXT_PAYLOAD_BYTES = 24u,
+    MIN_INT32_PAYLOAD_BYTES = 4u,
+    MAX_INT32_PAYLOAD_BYTES = 24u,
+    COORD_PAYLOAD_BYTES = 8u,
+    PRINTABLE_ASCII_MIN = 32u,
+    PRINTABLE_ASCII_MAX = 126u
+};
+
+/* ======================================================================
+ * Little-endian readers
+ * ====================================================================== */
+
+static uint32_t read_le_uint32(const uint8_t *bytes, unsigned byte_count) {
+    uint32_t value = 0u;
+    for (unsigned i = 0u; i < byte_count; i++) {
+        value |= ((uint32_t)bytes[i]) << (8u * i);
+    }
+    return value;
 }
 
-static uint32_t read_u32_le(const uint8_t *buf) {
-    return (uint32_t)buf[0] |
-           ((uint32_t)buf[1] << 8) |
-           ((uint32_t)buf[2] << 16) |
-           ((uint32_t)buf[3] << 24);
+static uint16_t read_le_u16(const uint8_t *bytes) {
+    return (uint16_t)read_le_uint32(bytes, 2u);
 }
 
-static int32_t read_i32_le(const uint8_t *buf) {
-    uint32_t raw = read_u32_le(buf);
-    int32_t val = 0;
-    memcpy(&val, &raw, sizeof(val));
-    return val;
+static int32_t read_le_i32(const uint8_t *bytes) {
+    uint32_t raw_bits = read_le_uint32(bytes, 4u);
+    int32_t result = 0;
+    memcpy(&result, &raw_bits, sizeof(result));
+    return result;
 }
 
-static float read_f32_le(const uint8_t *buf) {
-    uint32_t raw = read_u32_le(buf);
-    float val = 0.0f;
-    memcpy(&val, &raw, sizeof(val));
-    return val;
+static float read_le_f32(const uint8_t *bytes) {
+    uint32_t raw_bits = read_le_uint32(bytes, 4u);
+    float result = 0.0f;
+    memcpy(&result, &raw_bits, sizeof(result));
+    return result;
 }
 
-static int get_file_size_bytes(FILE *fp, uint64_t *out_size) {
-    if (fp == NULL || out_size == NULL) {
+/* ======================================================================
+ * File & header validation
+ * ====================================================================== */
+
+static int fetch_file_byte_size(FILE *fp, uint64_t *out_bytes) {
+    if (fp == NULL || out_bytes == NULL) {
         return 0;
     }
     if (fseek(fp, 0L, SEEK_END) != 0) {
         return 0;
     }
-    long size = ftell(fp);
-    if (size < 0L) {
+    long end_pos = ftell(fp);
+    if (end_pos < 0L || fseek(fp, 0L, SEEK_SET) != 0) {
         return 0;
     }
-    if (fseek(fp, 0L, SEEK_SET) != 0) {
-        return 0;
-    }
-    *out_size = (uint64_t)size;
+    *out_bytes = (uint64_t)end_pos;
     return 1;
 }
 
-static int parse_and_validate_header(FILE *fp, uint64_t actual_size, EvidenceHeader *hdr) {
-    uint8_t buf[EXPECTED_HEADER_SIZE];
-    if (fread(buf, 1u, EXPECTED_HEADER_SIZE, fp) != EXPECTED_HEADER_SIZE) {
+static void decode_header_fields(const uint8_t *raw, EvidenceHeader *hdr) {
+    memcpy(hdr->magic, raw, 4u);
+    hdr->version      = read_le_u16(raw + 4);
+    hdr->record_count = read_le_u16(raw + 6);
+    hdr->record_size  = read_le_u16(raw + 8);
+    hdr->header_size  = read_le_u16(raw + 10);
+    hdr->evidence_no  = read_le_u16(raw + 12);
+    hdr->reserved     = read_le_u16(raw + 14);
+}
+
+typedef struct {
+    const char *field_name;
+    unsigned int expected_val;
+    unsigned int (*extract)(const EvidenceHeader *hdr);
+} ExpectedFieldCheck;
+
+static unsigned int extract_record_count(const EvidenceHeader *h) { return h->record_count; }
+static unsigned int extract_record_size(const EvidenceHeader *h)  { return h->record_size; }
+static unsigned int extract_header_size(const EvidenceHeader *h)  { return h->header_size; }
+
+static int has_ciuf_magic(const EvidenceHeader *hdr) {
+    static const char expected_magic[4] = {'C', 'I', 'U', 'F'};
+    return memcmp(hdr->magic, expected_magic, 4u) == 0;
+}
+
+static int read_and_check_header(FILE *fp, uint64_t actual_bytes, EvidenceHeader *hdr) {
+    uint8_t header_buf[EXPECTED_HEADER_SIZE];
+    if (fread(header_buf, 1u, EXPECTED_HEADER_SIZE, fp) != EXPECTED_HEADER_SIZE) {
         fprintf(stderr, "Error: failed to read %u-byte header (file truncated or unreadable).\n",
                 EXPECTED_HEADER_SIZE);
         return 0;
     }
+    decode_header_fields(header_buf, hdr);
 
-    memcpy(hdr->magic, buf, 4u);
-    hdr->version = read_u16_le(&buf[4]);
-    hdr->record_count = read_u16_le(&buf[6]);
-    hdr->record_size = read_u16_le(&buf[8]);
-    hdr->header_size = read_u16_le(&buf[10]);
-    hdr->evidence_no = read_u16_le(&buf[12]);
-    hdr->reserved = read_u16_le(&buf[14]);
-
-    if (hdr->magic[0] != 'C' || hdr->magic[1] != 'I' ||
-        hdr->magic[2] != 'U' || hdr->magic[3] != 'F') {
+    if (!has_ciuf_magic(hdr)) {
         fprintf(stderr, "Error: invalid magic bytes (expected 'CIUF').\n");
         return 0;
     }
+
     if (hdr->version != EXPECTED_VERSION) {
         fprintf(stderr, "Error: unsupported header version %u (expected %u).\n",
                 hdr->version, EXPECTED_VERSION);
         return 0;
     }
-    if (hdr->record_count != EXPECTED_RECORD_COUNT) {
-        fprintf(stderr, "Error: invalid record_count %u (expected %u).\n",
-                hdr->record_count, EXPECTED_RECORD_COUNT);
-        return 0;
+
+    static const ExpectedFieldCheck checks[] = {
+        {"record_count", EXPECTED_RECORD_COUNT, extract_record_count},
+        {"record_size",  EXPECTED_RECORD_SIZE,  extract_record_size},
+        {"header_size",  EXPECTED_HEADER_SIZE,  extract_header_size},
+    };
+    for (size_t idx = 0; idx < sizeof(checks) / sizeof(checks[0]); idx++) {
+        unsigned int actual_val = checks[idx].extract(hdr);
+        if (actual_val != checks[idx].expected_val) {
+            fprintf(stderr, "Error: invalid %s %u (expected %u).\n",
+                    checks[idx].field_name, actual_val, checks[idx].expected_val);
+            return 0;
+        }
     }
-    if (hdr->record_size != EXPECTED_RECORD_SIZE) {
-        fprintf(stderr, "Error: invalid record_size %u (expected %u).\n",
-                hdr->record_size, EXPECTED_RECORD_SIZE);
-        return 0;
-    }
-    if (hdr->header_size != EXPECTED_HEADER_SIZE) {
-        fprintf(stderr, "Error: invalid header_size %u (expected %u).\n",
-                hdr->header_size, EXPECTED_HEADER_SIZE);
-        return 0;
-    }
+
     if (hdr->reserved != EXPECTED_RESERVED) {
         fprintf(stderr, "Error: reserved field must be %u, got %u.\n",
                 EXPECTED_RESERVED, hdr->reserved);
         return 0;
     }
 
-    uint64_t expected_size = (uint64_t)hdr->header_size +
-                             (uint64_t)hdr->record_count * (uint64_t)hdr->record_size;
-    if (actual_size != expected_size) {
+    uint64_t expected_total_bytes = (uint64_t)hdr->header_size +
+                                    (uint64_t)hdr->record_count * (uint64_t)hdr->record_size;
+    if (actual_bytes != expected_total_bytes) {
         fprintf(stderr, "Error: file size mismatch (actual %llu bytes, expected %llu bytes).\n",
-                (unsigned long long)actual_size, (unsigned long long)expected_size);
+                (unsigned long long)actual_bytes, (unsigned long long)expected_total_bytes);
         return 0;
     }
-
     return 1;
 }
 
-static int is_valid_length_for_type(uint8_t type, uint16_t len) {
-    if (len == 0u || len > PAYLOAD_MAX_BYTES) {
+/* ======================================================================
+ * Payload validation & decoding
+ * ====================================================================== */
+
+static int payload_length_matches_type(uint8_t type, uint16_t length) {
+    if (length == 0u || length > PAYLOAD_MAX_BYTES) {
         return 0;
     }
-    switch (type) {
-        case TYPE_TEXT:
-            return (len >= 1u && len <= 24u);
-        case TYPE_INT32:
-            return ((len % 4u) == 0u && len >= 4u && len <= 24u);
-        case TYPE_COORD:
-            return (len == 8u);
-        default:
-            return 0;
+    if (type == TYPE_TEXT) {
+        return length <= MAX_TEXT_PAYLOAD_BYTES;
     }
+    if (type == TYPE_INT32) {
+        return length >= MIN_INT32_PAYLOAD_BYTES &&
+               length <= MAX_INT32_PAYLOAD_BYTES &&
+               (length & 3u) == 0u;
+    }
+    if (type == TYPE_COORD) {
+        return length == COORD_PAYLOAD_BYTES;
+    }
+    return 0;
 }
 
-static uint16_t compute_checksum(const uint8_t *payload, uint16_t len) {
-    unsigned int sum = 0u;
-    for (uint16_t i = 0u; i < len; i++) {
-        sum += (unsigned int)payload[i];
+static uint16_t sum_payload_checksum(const uint8_t *payload, uint16_t length) {
+    unsigned int acc = 0u;
+    const uint8_t *limit = payload + length;
+    while (payload != limit) {
+        acc += *payload++;
     }
-    return (uint16_t)(sum % 65536u);
+    return (uint16_t)(acc & 0xFFFFu);
 }
 
-static void decode_payload(RecordEntry *rec) {
+static void parse_typed_payload(RecordEntry *rec) {
     rec->payload_decoded = 0;
     memset(&rec->decoded, 0, sizeof(rec->decoded));
 
-    if (!is_valid_length_for_type(rec->type, rec->data_length)) {
+    if (!payload_length_matches_type(rec->type, rec->data_length)) {
         return;
     }
 
-    switch (rec->type) {
-        case TYPE_TEXT: {
-            memcpy(rec->decoded.text, rec->raw_payload, rec->data_length);
-            rec->decoded.text[rec->data_length] = '\0';
-            rec->payload_decoded = 1;
-            break;
+    if (rec->type == TYPE_TEXT) {
+        memcpy(rec->decoded.text, rec->raw_payload, rec->data_length);
+        rec->decoded.text[rec->data_length] = '\0';
+        rec->payload_decoded = 1;
+    } else if (rec->type == TYPE_INT32) {
+        size_t count = (size_t)rec->data_length / 4u;
+        for (size_t k = 0; k < count && k < MAX_INT32_ITEMS; k++) {
+            rec->decoded.int32_values[k] = read_le_i32(rec->raw_payload + 4u * k);
         }
-        case TYPE_INT32: {
-            size_t count = (size_t)rec->data_length / 4u;
-            for (size_t i = 0; i < count && i < MAX_INT32_ITEMS; i++) {
-                rec->decoded.int32_values[i] = read_i32_le(&rec->raw_payload[i * 4u]);
-            }
-            rec->payload_decoded = 1;
-            break;
-        }
-        case TYPE_COORD: {
-            rec->decoded.coord.latitude = read_f32_le(&rec->raw_payload[0]);
-            rec->decoded.coord.longitude = read_f32_le(&rec->raw_payload[4]);
-            rec->payload_decoded = 1;
-            break;
-        }
-        default:
-            break;
+        rec->payload_decoded = 1;
+    } else if (rec->type == TYPE_COORD) {
+        rec->decoded.coord.latitude  = read_le_f32(rec->raw_payload);
+        rec->decoded.coord.longitude = read_le_f32(rec->raw_payload + 4);
+        rec->payload_decoded = 1;
     }
 }
 
-static int append_size_t(size_t **arr, size_t *count, size_t *cap, size_t value) {
-    if (*count == *cap) {
-        size_t new_cap = (*cap == 0u) ? 8u : (*cap * 2u);
-        size_t *grown = realloc(*arr, new_cap * sizeof(size_t));
-        if (grown == NULL) {
-            return 0;
-        }
-        *arr = grown;
-        *cap = new_cap;
+/* ======================================================================
+ * Dynamic list helpers
+ * ====================================================================== */
+
+static int ensure_list_capacity(void **items, size_t used, size_t *capacity, size_t item_bytes) {
+    if (used < *capacity) {
+        return 1;
     }
-    (*arr)[*count] = value;
-    (*count)++;
+    size_t grown = (*capacity == 0u) ? 8u : (*capacity * 2u);
+    void *resized = realloc(*items, grown * item_bytes);
+    if (resized == NULL) {
+        return 0;
+    }
+    *items = resized;
+    *capacity = grown;
     return 1;
 }
 
-static int append_u16(uint16_t **arr, size_t *count, size_t *cap, uint16_t value) {
-    if (*count == *cap) {
-        size_t new_cap = (*cap == 0u) ? 8u : (*cap * 2u);
-        uint16_t *grown = realloc(*arr, new_cap * sizeof(uint16_t));
-        if (grown == NULL) {
-            return 0;
-        }
-        *arr = grown;
-        *cap = new_cap;
+static int append_recovered_index(ForensicsSummary *summary, size_t record_idx) {
+    if (!ensure_list_capacity((void **)&summary->recovered_indices,
+                              summary->recovered_count,
+                              &summary->recovered_capacity,
+                              sizeof(size_t))) {
+        return 0;
     }
-    (*arr)[*count] = value;
-    (*count)++;
+    summary->recovered_indices[summary->recovered_count++] = record_idx;
     return 1;
 }
 
-static int has_seen_id(const uint16_t *seen_ids, size_t seen_count, uint16_t id) {
-    for (size_t i = 0; i < seen_count; i++) {
-        if (seen_ids[i] == id) {
+static int append_duplicate_id(ForensicsSummary *summary, uint16_t record_id) {
+    if (!ensure_list_capacity((void **)&summary->duplicate_ids,
+                              summary->duplicate_count,
+                              &summary->duplicate_capacity,
+                              sizeof(uint16_t))) {
+        return 0;
+    }
+    summary->duplicate_ids[summary->duplicate_count++] = record_id;
+    return 1;
+}
+
+static int seen_id_list_contains(const uint16_t *seen_ids, size_t seen_len, uint16_t target_id) {
+    while (seen_len-- > 0u) {
+        if (seen_ids[seen_len] == target_id) {
             return 1;
         }
     }
     return 0;
 }
 
-static int parse_and_classify_records(
+/* ======================================================================
+ * Record unpacking & classification
+ * ====================================================================== */
+
+static void decode_record_fields(RecordEntry *rec, size_t index, const uint8_t *raw) {
+    rec->index = index;
+    rec->id = read_le_u16(raw);
+    rec->status = raw[2];
+    rec->type = raw[3];
+    rec->data_length = read_le_u16(raw + 4);
+    rec->stored_checksum = read_le_u16(raw + 6);
+    rec->computed_checksum = 0u;
+    rec->checksum_valid = 0;
+    rec->payload_decoded = 0;
+
+    memcpy(rec->filename, raw + 8, FILENAME_RAW_BYTES);
+    rec->filename[FILENAME_RAW_BYTES] = '\0';
+    memcpy(rec->raw_payload, raw + 24, PAYLOAD_MAX_BYTES);
+}
+
+static RecordClass determine_record_class(RecordEntry *rec, int is_duplicate) {
+    int valid_status = (rec->status == STATUS_ACTIVE || rec->status == STATUS_DELETED);
+    if (!valid_status) {
+        return CLASS_DAMAGED_STATUS;
+    }
+
+    int valid_type = (rec->type == TYPE_TEXT || rec->type == TYPE_INT32 || rec->type == TYPE_COORD);
+    if (!valid_type) {
+        return CLASS_DAMAGED_TYPE;
+    }
+
+    if (rec->id == 0u || rec->id > 999u) {
+        return CLASS_INVALID_ID;
+    }
+
+    if (!payload_length_matches_type(rec->type, rec->data_length)) {
+        return CLASS_INVALID_LENGTH;
+    }
+
+    rec->computed_checksum = sum_payload_checksum(rec->raw_payload, rec->data_length);
+    rec->checksum_valid = (rec->computed_checksum == rec->stored_checksum);
+    if (!rec->checksum_valid) {
+        return CLASS_BAD_CHECKSUM;
+    }
+
+    if (is_duplicate) {
+        return CLASS_DUPLICATE_ID;
+    }
+
+    return (rec->status == STATUS_ACTIVE) ? CLASS_VALID_ACTIVE : CLASS_RECOVERED;
+}
+
+static int update_summary_for_record(ForensicsSummary *summary, RecordEntry *rec) {
+    switch (rec->classification) {
+        case CLASS_VALID_ACTIVE:
+            summary->valid_active++;
+            parse_typed_payload(rec);
+            return 1;
+
+        case CLASS_RECOVERED:
+            summary->recovered_records++;
+            parse_typed_payload(rec);
+            if (!append_recovered_index(summary, rec->index)) {
+                fprintf(stderr, "Error: out of memory recording recovered index.\n");
+                return 0;
+            }
+            return 1;
+
+        case CLASS_DAMAGED_STATUS: summary->damaged_status++; break;
+        case CLASS_DAMAGED_TYPE:   summary->damaged_type++;   break;
+        case CLASS_INVALID_ID:     summary->invalid_id++;     break;
+        case CLASS_INVALID_LENGTH: summary->invalid_length++; break;
+        case CLASS_BAD_CHECKSUM:   summary->bad_checksum++;   break;
+        case CLASS_DUPLICATE_ID:
+            summary->duplicate_id++;
+            if (!append_duplicate_id(summary, rec->id)) {
+                fprintf(stderr, "Error: out of memory recording duplicate ID.\n");
+                return 0;
+            }
+            break;
+        default:
+            return 1;
+    }
+    summary->invalid_records++;
+    return 1;
+}
+
+static int scan_all_records(
     FILE *fp,
     const EvidenceHeader *hdr,
     RecordEntry *records,
@@ -227,98 +354,42 @@ static int parse_and_classify_records(
         fprintf(stderr, "Error: out of memory allocating seen_ids.\n");
         return 0;
     }
-    size_t seen_count = 0;
 
+    size_t seen_count = 0;
+    int status_ok = 1;
     summary->total_records = (size_t)hdr->record_count;
 
-    for (size_t i = 0; i < (size_t)hdr->record_count; i++) {
-        uint8_t buf[EXPECTED_RECORD_SIZE];
-        if (fread(buf, 1u, (size_t)hdr->record_size, fp) != (size_t)hdr->record_size) {
+    for (size_t i = 0; i < (size_t)hdr->record_count && status_ok; i++) {
+        uint8_t record_buf[EXPECTED_RECORD_SIZE];
+        if (fread(record_buf, 1u, (size_t)hdr->record_size, fp) != (size_t)hdr->record_size) {
             fprintf(stderr, "Error: failed to read record %zu.\n", i);
-            free(seen_ids);
-            return 0;
+            status_ok = 0;
+            break;
         }
 
         RecordEntry *rec = &records[i];
-        rec->index = i;
-        rec->id = read_u16_le(&buf[0]);
-        rec->status = buf[2];
-        rec->type = buf[3];
-        rec->data_length = read_u16_le(&buf[4]);
-        rec->stored_checksum = read_u16_le(&buf[6]);
-        rec->computed_checksum = 0u;
-        rec->checksum_valid = 0;
-        rec->payload_decoded = 0;
-
-        memcpy(rec->filename, &buf[8], FILENAME_RAW_BYTES);
-        rec->filename[FILENAME_RAW_BYTES] = '\0';
-
-        memcpy(rec->raw_payload, &buf[24], PAYLOAD_MAX_BYTES);
+        decode_record_fields(rec, i, record_buf);
 
         if (rec->status == STATUS_DELETED) {
             summary->deleted_records++;
         }
 
-        int is_dup = has_seen_id(seen_ids, seen_count, rec->id);
+        int is_dup = seen_id_list_contains(seen_ids, seen_count, rec->id);
         seen_ids[seen_count++] = rec->id;
 
-        /* Priority-ordered classification: 1 -> 8 (first match wins) */
-        if (rec->status != STATUS_ACTIVE && rec->status != STATUS_DELETED) {
-            rec->classification = CLASS_DAMAGED_STATUS;
-            summary->damaged_status++;
-            summary->invalid_records++;
-        } else if (rec->type != TYPE_TEXT && rec->type != TYPE_INT32 && rec->type != TYPE_COORD) {
-            rec->classification = CLASS_DAMAGED_TYPE;
-            summary->damaged_type++;
-            summary->invalid_records++;
-        } else if (rec->id == 0u || rec->id > 999u) {
-            rec->classification = CLASS_INVALID_ID;
-            summary->invalid_id++;
-            summary->invalid_records++;
-        } else if (!is_valid_length_for_type(rec->type, rec->data_length)) {
-            rec->classification = CLASS_INVALID_LENGTH;
-            summary->invalid_length++;
-            summary->invalid_records++;
-        } else {
-            rec->computed_checksum = compute_checksum(rec->raw_payload, rec->data_length);
-            rec->checksum_valid = (rec->computed_checksum == rec->stored_checksum);
-            if (!rec->checksum_valid) {
-                rec->classification = CLASS_BAD_CHECKSUM;
-                summary->bad_checksum++;
-                summary->invalid_records++;
-            } else if (is_dup) {
-                rec->classification = CLASS_DUPLICATE_ID;
-                summary->duplicate_id++;
-                summary->invalid_records++;
-                if (!append_u16(&summary->duplicate_ids, &summary->duplicate_count,
-                                &summary->duplicate_capacity, rec->id)) {
-                    fprintf(stderr, "Error: out of memory recording duplicate ID.\n");
-                    free(seen_ids);
-                    return 0;
-                }
-            } else if (rec->status == STATUS_ACTIVE) {
-                rec->classification = CLASS_VALID_ACTIVE;
-                summary->valid_active++;
-                decode_payload(rec);
-            } else {
-                rec->classification = CLASS_RECOVERED;
-                summary->recovered_records++;
-                decode_payload(rec);
-                if (!append_size_t(&summary->recovered_indices, &summary->recovered_count,
-                                 &summary->recovered_capacity, rec->index)) {
-                    fprintf(stderr, "Error: out of memory recording recovered index.\n");
-                    free(seen_ids);
-                    return 0;
-                }
-            }
-        }
+        rec->classification = determine_record_class(rec, is_dup);
+        status_ok = update_summary_for_record(summary, rec);
     }
 
     free(seen_ids);
-    return 1;
+    return status_ok;
 }
 
-static const char *class_label(RecordClass cls) {
+/* ======================================================================
+ * Report formatting & file output
+ * ====================================================================== */
+
+static const char *label_for_class(RecordClass cls) {
     switch (cls) {
         case CLASS_DAMAGED_STATUS: return "DAMAGED_STATUS";
         case CLASS_DAMAGED_TYPE:   return "DAMAGED_TYPE";
@@ -332,63 +403,67 @@ static const char *class_label(RecordClass cls) {
     }
 }
 
-static void write_sanitized_filename(FILE *out, const char *raw_name) {
-    for (size_t i = 0; i < FILENAME_RAW_BYTES && raw_name[i] != '\0'; i++) {
-        unsigned char ch = (unsigned char)raw_name[i];
-        if (ch >= 32u && ch <= 126u) {
-            fputc((int)ch, out);
-        } else {
-            fputc('?', out);
-        }
+static int is_printable_ascii(unsigned char ch) {
+    return ch >= PRINTABLE_ASCII_MIN && ch <= PRINTABLE_ASCII_MAX;
+}
+
+static void print_safe_filename(FILE *out, const char *name) {
+    for (size_t i = 0; i < FILENAME_RAW_BYTES && name[i] != '\0'; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        fputc(is_printable_ascii(ch) ? (int)ch : '?', out);
     }
 }
 
-static void write_decoded_payload(FILE *out, const RecordEntry *rec) {
+static void print_decoded_value(FILE *out, const RecordEntry *rec) {
     if (!rec->payload_decoded) {
         return;
     }
-    if (rec->type == TYPE_TEXT) {
-        fprintf(out, "TEXT: \"");
-        for (uint16_t i = 0; i < rec->data_length; i++) {
-            unsigned char ch = (unsigned char)rec->decoded.text[i];
-            if (ch >= 32u && ch <= 126u) {
-                fputc((int)ch, out);
-            } else {
-                fprintf(out, "\\x%02X", (unsigned int)ch);
+
+    switch (rec->type) {
+        case TYPE_TEXT:
+            fputs("TEXT: \"", out);
+            for (uint16_t i = 0; i < rec->data_length; i++) {
+                unsigned char ch = (unsigned char)rec->decoded.text[i];
+                if (is_printable_ascii(ch)) {
+                    fputc((int)ch, out);
+                } else {
+                    fprintf(out, "\\x%02X", (unsigned int)ch);
+                }
             }
-        }
-        fprintf(out, "\"\n");
-    } else if (rec->type == TYPE_INT32) {
-        size_t count = (size_t)rec->data_length / 4u;
-        fprintf(out, "INT32: ");
-        for (size_t i = 0; i < count; i++) {
-            if (i > 0) {
-                fprintf(out, ", ");
+            fputs("\"\n", out);
+            break;
+
+        case TYPE_INT32: {
+            size_t item_count = (size_t)rec->data_length / 4u;
+            fputs("INT32: ", out);
+            for (size_t i = 0; i < item_count; i++) {
+                fprintf(out, i == 0 ? "%d" : ", %d", rec->decoded.int32_values[i]);
             }
-            fprintf(out, "%d", rec->decoded.int32_values[i]);
+            fputc('\n', out);
+            break;
         }
-        fprintf(out, "\n");
-    } else if (rec->type == TYPE_COORD) {
-        fprintf(out, "COORD: %.6f, %.6f\n",
-                rec->decoded.coord.latitude,
-                rec->decoded.coord.longitude);
+
+        case TYPE_COORD:
+            fprintf(out, "COORD: %.6f, %.6f\n",
+                    rec->decoded.coord.latitude,
+                    rec->decoded.coord.longitude);
+            break;
+
+        default:
+            break;
     }
 }
 
-static void write_report_to_stream(
-    FILE *out,
-    const char *source_path,
-    const EvidenceHeader *hdr,
-    const RecordEntry *records,
-    const ForensicsSummary *summary
-) {
+static void print_report_banner(FILE *out, const char *src_path, const EvidenceHeader *hdr) {
     fprintf(out, "BINARY DATA FORENSICS AND RECOVERY REPORT\n");
-    fprintf(out, "Source File: %s\n", source_path);
+    fprintf(out, "Source File: %s\n", src_path);
     fprintf(out, "Evidence No: %u | Header Size: %u | Record Count: %u | Record Size: %u\n\n",
             hdr->evidence_no, hdr->header_size, hdr->record_count, hdr->record_size);
+}
 
+static void print_record_entries(FILE *out, const RecordEntry *records, size_t total) {
     fprintf(out, "RECORD ANALYSIS\n");
-    for (size_t i = 0; i < summary->total_records; i++) {
+    for (size_t i = 0; i < total; i++) {
         const RecordEntry *rec = &records[i];
         fprintf(out, "[%02zu] ID-%u STATUS-0x%02X TYPE-%u LEN-%u FILE-\"",
                 rec->index,
@@ -396,97 +471,117 @@ static void write_report_to_stream(
                 (unsigned int)rec->status,
                 (unsigned int)rec->type,
                 (unsigned int)rec->data_length);
-        write_sanitized_filename(out, rec->filename);
-        fprintf(out, "\" %s\n", class_label(rec->classification));
+        print_safe_filename(out, rec->filename);
+        fprintf(out, "\" %s\n", label_for_class(rec->classification));
 
         if (rec->classification == CLASS_RECOVERED || rec->classification == CLASS_VALID_ACTIVE) {
-            write_decoded_payload(out, rec);
+            print_decoded_value(out, rec);
         }
     }
+}
 
+static void print_summary_block(FILE *out, const ForensicsSummary *summary) {
     fprintf(out, "\nSUMMARY\n");
-    fprintf(out, "Total records: %zu\n", summary->total_records);
-    fprintf(out, "Valid active records: %zu\n", summary->valid_active);
-    fprintf(out, "Deleted records: %zu\n", summary->deleted_records);
-    fprintf(out, "Recovered records: %zu\n", summary->recovered_records);
-    fprintf(out, "Invalid records: %zu\n", summary->invalid_records);
-    fprintf(out, "Damaged status: %zu\n", summary->damaged_status);
-    fprintf(out, "Damaged type: %zu\n", summary->damaged_type);
-    fprintf(out, "Invalid ID: %zu\n", summary->invalid_id);
-    fprintf(out, "Invalid length: %zu\n", summary->invalid_length);
-    fprintf(out, "Bad checksum: %zu\n", summary->bad_checksum);
-    fprintf(out, "Duplicate ID: %zu\n", summary->duplicate_id);
+
+    const struct {
+        const char *label;
+        size_t count;
+    } metrics[] = {
+        {"Total records",        summary->total_records},
+        {"Valid active records", summary->valid_active},
+        {"Deleted records",      summary->deleted_records},
+        {"Recovered records",    summary->recovered_records},
+        {"Invalid records",      summary->invalid_records},
+        {"Damaged status",       summary->damaged_status},
+        {"Damaged type",         summary->damaged_type},
+        {"Invalid ID",           summary->invalid_id},
+        {"Invalid length",       summary->invalid_length},
+        {"Bad checksum",         summary->bad_checksum},
+        {"Duplicate ID",         summary->duplicate_id},
+    };
+    for (size_t i = 0; i < sizeof(metrics) / sizeof(metrics[0]); i++) {
+        fprintf(out, "%s: %zu\n", metrics[i].label, metrics[i].count);
+    }
 
     fprintf(out, "Duplicate IDs detected: ");
     if (summary->duplicate_count == 0u) {
         fprintf(out, "none\n");
-    } else {
-        for (size_t i = 0; i < summary->duplicate_count; i++) {
-            if (i > 0) {
-                fprintf(out, ", ");
-            }
-            fprintf(out, "%u", (unsigned int)summary->duplicate_ids[i]);
-        }
-        fprintf(out, "\n");
+        return;
     }
+    for (size_t i = 0; i < summary->duplicate_count; i++) {
+        fprintf(out, i == 0 ? "%u" : ", %u", (unsigned int)summary->duplicate_ids[i]);
+    }
+    fputc('\n', out);
 }
 
-static int save_report_file(
-    const char *report_path,
+static void render_full_report(
+    FILE *out,
     const char *source_path,
     const EvidenceHeader *hdr,
     const RecordEntry *records,
     const ForensicsSummary *summary
 ) {
-    FILE *report_fp = fopen(report_path, "w");
-    if (report_fp == NULL) {
+    print_report_banner(out, source_path, hdr);
+    print_record_entries(out, records, summary->total_records);
+    print_summary_block(out, summary);
+}
+
+static int write_report_to_path(
+    const char *target_path,
+    const char *source_path,
+    const EvidenceHeader *hdr,
+    const RecordEntry *records,
+    const ForensicsSummary *summary
+) {
+    FILE *fp = fopen(target_path, "w");
+    if (fp == NULL) {
         fprintf(stderr, "Error: unable to write report to '%s': %s\n",
-                report_path, strerror(errno));
+                target_path, strerror(errno));
         return 0;
     }
-    write_report_to_stream(report_fp, source_path, hdr, records, summary);
-    if (fclose(report_fp) != 0) {
+    render_full_report(fp, source_path, hdr, records, summary);
+    if (fclose(fp) != 0) {
         fprintf(stderr, "Error: failed while closing '%s': %s\n",
-                report_path, strerror(errno));
+                target_path, strerror(errno));
         return 0;
     }
     return 1;
 }
 
-static void build_test_report_path(const char *input_path, char *out_path, size_t out_size) {
-    const char *base = input_path;
-    for (const char *p = input_path; *p != '\0'; p++) {
-        if (*p == '/' || *p == '\\') {
-            base = p + 1;
+/* ======================================================================
+ * Path helpers, cleanup & CLI parser
+ * ====================================================================== */
+
+static void make_test_report_path(const char *input_path, char *out_buf, size_t out_cap) {
+    const char *base_name = input_path;
+    for (const char *cursor = input_path; *cursor != '\0'; cursor++) {
+        if (*cursor == '/' || *cursor == '\\') {
+            base_name = cursor + 1;
         }
     }
 
     char stem[128];
-    size_t j = 0;
-    for (size_t i = 0; base[i] != '\0' && j < sizeof(stem) - 1u; i++) {
-        if (base[i] == '.') {
-            break;
-        }
-        unsigned char ch = (unsigned char)base[i];
-        if ((ch >= 'a' && ch <= 'z') ||
-            (ch >= 'A' && ch <= 'Z') ||
-            (ch >= '0' && ch <= '9') ||
-            ch == '_' || ch == '-') {
-            stem[j++] = (char)ch;
-        } else {
-            stem[j++] = '_';
-        }
+    size_t len = 0;
+    for (const char *cursor = base_name;
+         *cursor != '\0' && *cursor != '.' && len < sizeof(stem) - 1u;
+         cursor++) {
+        unsigned char ch = (unsigned char)*cursor;
+        int safe_char = (ch >= 'a' && ch <= 'z') ||
+                        (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') ||
+                        ch == '_' || ch == '-';
+        stem[len++] = safe_char ? (char)ch : '_';
     }
-    if (j == 0u) {
+    if (len == 0u) {
         strcpy(stem, "evidence");
     } else {
-        stem[j] = '\0';
+        stem[len] = '\0';
     }
 
-    snprintf(out_path, out_size, "tests/report_%s.txt", stem);
+    snprintf(out_buf, out_cap, "tests/report_%s.txt", stem);
 }
 
-static void free_summary(ForensicsSummary *summary) {
+static void release_summary_buffers(ForensicsSummary *summary) {
     free(summary->recovered_indices);
     summary->recovered_indices = NULL;
     summary->recovered_count = 0;
@@ -498,46 +593,94 @@ static void free_summary(ForensicsSummary *summary) {
     summary->duplicate_capacity = 0;
 }
 
-static void print_usage(const char *prog) {
+static void show_cli_usage(const char *prog_name) {
     fprintf(stderr,
             "Usage: %s <evidence_file> [options]\n"
             "Options:\n"
             "  -t, --save-test-report   Save an archived copy in tests/report_<name>.txt\n"
             "  -o <output_path>         Save an additional report to <output_path>\n"
             "  --no-default-report      Do not overwrite recovery_report.txt in root\n",
-            prog != NULL ? prog : "forensics");
+            prog_name != NULL ? prog_name : "forensics");
 }
 
-static int parse_cli_args(int argc, char *argv[], CliOptions *opts) {
+static int parse_arguments(int argc, char *argv[], CliOptions *opts) {
     memset(opts, 0, sizeof(*opts));
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--save-test-report") == 0) {
+
+    int idx = 1;
+    while (idx < argc) {
+        const char *arg = argv[idx];
+
+        if (strcmp(arg, "-t") == 0 || strcmp(arg, "--save-test-report") == 0) {
             opts->save_in_tests_dir = 1;
-        } else if (strcmp(argv[i], "--no-default-report") == 0) {
+        } else if (strcmp(arg, "--no-default-report") == 0) {
             opts->skip_default_report = 1;
-        } else if (strcmp(argv[i], "-o") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        } else if (strcmp(arg, "-o") == 0) {
+            if (idx + 1 >= argc || argv[idx + 1][0] == '\0') {
                 fprintf(stderr, "Error: -o requires an output file path.\n");
                 return 0;
             }
-            opts->custom_report_path = argv[++i];
-        } else if (argv[i][0] == '-') {
-            fprintf(stderr, "Error: unknown option '%s'.\n", argv[i]);
+            idx++;
+            opts->custom_report_path = argv[idx];
+        } else if (arg[0] == '-') {
+            fprintf(stderr, "Error: unknown option '%s'.\n", arg);
             return 0;
         } else if (opts->input_path == NULL) {
-            opts->input_path = argv[i];
+            opts->input_path = argv[idx];
         } else {
-            fprintf(stderr, "Error: unexpected extra argument '%s'.\n", argv[i]);
+            fprintf(stderr, "Error: unexpected extra argument '%s'.\n", arg);
             return 0;
         }
+        idx++;
     }
-    return (opts->input_path != NULL && opts->input_path[0] != '\0');
+    return opts->input_path != NULL && opts->input_path[0] != '\0';
+}
+
+/* ======================================================================
+ * Output dispatch
+ * ====================================================================== */
+
+static int dispatch_reports(
+    const CliOptions *opts,
+    const EvidenceHeader *hdr,
+    const RecordEntry *records,
+    const ForensicsSummary *summary
+) {
+    int ok = 1;
+
+    render_full_report(stdout, opts->input_path, hdr, records, summary);
+
+    if (!opts->skip_default_report) {
+        ok = write_report_to_path("recovery_report.txt", opts->input_path, hdr, records, summary);
+    }
+
+    if (ok && opts->save_in_tests_dir) {
+        if (MAKE_DIR("tests") != 0 && errno != EEXIST) {
+            fprintf(stderr, "Error: unable to create 'tests' directory: %s\n", strerror(errno));
+            ok = 0;
+        } else {
+            char test_report_path[MAX_PATH_BUF];
+            make_test_report_path(opts->input_path, test_report_path, sizeof(test_report_path));
+            ok = write_report_to_path(test_report_path, opts->input_path, hdr, records, summary);
+            if (ok) {
+                printf("\n[Saved test report to %s]\n", test_report_path);
+            }
+        }
+    }
+
+    if (ok && opts->custom_report_path != NULL) {
+        ok = write_report_to_path(opts->custom_report_path, opts->input_path, hdr, records, summary);
+        if (ok) {
+            printf("\n[Saved custom report to %s]\n", opts->custom_report_path);
+        }
+    }
+
+    return ok;
 }
 
 int main(int argc, char *argv[]) {
     CliOptions opts;
-    if (!parse_cli_args(argc, argv, &opts)) {
-        print_usage(argc > 0 ? argv[0] : "forensics");
+    if (!parse_arguments(argc, argv, &opts)) {
+        show_cli_usage(argc > 0 ? argv[0] : "forensics");
         return EXIT_FAILURE;
     }
 
@@ -547,8 +690,8 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    uint64_t actual_size = 0u;
-    if (!get_file_size_bytes(fp, &actual_size)) {
+    uint64_t file_bytes = 0u;
+    if (!fetch_file_byte_size(fp, &file_bytes)) {
         fprintf(stderr, "Error: unable to determine size of '%s'.\n", opts.input_path);
         fclose(fp);
         return EXIT_FAILURE;
@@ -556,7 +699,7 @@ int main(int argc, char *argv[]) {
 
     EvidenceHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
-    if (!parse_and_validate_header(fp, actual_size, &hdr)) {
+    if (!read_and_check_header(fp, file_bytes, &hdr)) {
         fclose(fp);
         return EXIT_FAILURE;
     }
@@ -571,53 +714,17 @@ int main(int argc, char *argv[]) {
     ForensicsSummary summary;
     memset(&summary, 0, sizeof(summary));
 
-    if (!parse_and_classify_records(fp, &hdr, records, &summary)) {
+    int parsed_ok = scan_all_records(fp, &hdr, records, &summary);
+    fclose(fp);
+    if (!parsed_ok) {
         free(records);
-        free_summary(&summary);
-        fclose(fp);
+        release_summary_buffers(&summary);
         return EXIT_FAILURE;
     }
 
-    fclose(fp);
-
-    /* 1. Always output full report to stdout */
-    write_report_to_stream(stdout, opts.input_path, &hdr, records, &summary);
-
-    int ok = 1;
-
-    /* 2. Write standard recovery_report.txt unless --no-default-report is passed */
-    if (!opts.skip_default_report) {
-        if (!save_report_file("recovery_report.txt", opts.input_path, &hdr, records, &summary)) {
-            ok = 0;
-        }
-    }
-
-    /* 3. Optional archive inside tests/ directory */
-    if (ok && opts.save_in_tests_dir) {
-        if (MAKE_DIR("tests") != 0 && errno != EEXIST) {
-            fprintf(stderr, "Error: unable to create 'tests' directory: %s\n", strerror(errno));
-            ok = 0;
-        } else {
-            char test_report_path[MAX_PATH_BUF];
-            build_test_report_path(opts.input_path, test_report_path, sizeof(test_report_path));
-            if (!save_report_file(test_report_path, opts.input_path, &hdr, records, &summary)) {
-                ok = 0;
-            } else {
-                printf("\n[Saved test report to %s]\n", test_report_path);
-            }
-        }
-    }
-
-    /* 4. Optional custom output path via -o */
-    if (ok && opts.custom_report_path != NULL) {
-        if (!save_report_file(opts.custom_report_path, opts.input_path, &hdr, records, &summary)) {
-            ok = 0;
-        } else {
-            printf("\n[Saved custom report to %s]\n", opts.custom_report_path);
-        }
-    }
+    int report_ok = dispatch_reports(&opts, &hdr, records, &summary);
 
     free(records);
-    free_summary(&summary);
-    return ok ? EXIT_SUCCESS : EXIT_FAILURE;
+    release_summary_buffers(&summary);
+    return report_ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }
